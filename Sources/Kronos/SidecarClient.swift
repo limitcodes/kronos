@@ -67,6 +67,19 @@ actor SidecarClient {
         }
     }
 
+    func hasOpenAIAuth() async throws -> Bool {
+        try startProcessIfNeeded()
+        let response = try await sendRequest(
+            type: "auth_status",
+            projectPath: nil,
+            text: nil
+        )
+        guard response.type == "auth_status" else {
+            throw SidecarError.malformedResponse
+        }
+        return response.text == "true"
+    }
+
     func initialize(projectPath: String) async throws -> String {
         try startProcessIfNeeded()
         let response = try await sendRequest(

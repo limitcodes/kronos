@@ -4,6 +4,8 @@ import AppKit
 @main
 struct KronosApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @FocusedValue(\.newChatAction) private var newChatAction
+    @FocusedValue(\.canCreateNewChat) private var canCreateNewChat
 
     var body: some Scene {
         WindowGroup("Kronos") {
@@ -12,6 +14,22 @@ struct KronosApp: App {
         }
         .defaultSize(width: 1220, height: 820)
         .windowResizability(.contentMinSize)
+        .commands {
+            CommandMenu("Chat") {
+                Button("New Chat") {
+                    newChatAction?()
+                }
+                .keyboardShortcut("n", modifiers: [.command])
+                .disabled(!(canCreateNewChat ?? false))
+            }
+
+            CommandGroup(after: .sidebar) {
+                Button("Toggle Sidebar") {
+                    NSApp.sendAction(#selector(NSSplitViewController.toggleSidebar(_:)), to: nil, from: nil)
+                }
+                .keyboardShortcut("b", modifiers: [.command])
+            }
+        }
     }
 }
 

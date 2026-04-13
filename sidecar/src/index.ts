@@ -11,7 +11,7 @@ import type { Model } from "@mariozechner/pi-ai";
 
 type SidecarRequest = {
   id: string;
-  type: "oauth_login" | "init" | "prompt";
+  type: "oauth_login" | "auth_status" | "init" | "prompt";
   projectPath?: string;
   text?: string;
 };
@@ -21,6 +21,7 @@ type SidecarResponse = {
   type:
     | "oauth_progress"
     | "oauth_ok"
+    | "auth_status"
     | "init_ok"
     | "prompt_delta"
     | "tool_start"
@@ -100,6 +101,14 @@ async function handleOAuthLogin(request: SidecarRequest): Promise<void> {
       error: error instanceof Error ? error.message : String(error),
     });
   }
+}
+
+function handleAuthStatus(request: SidecarRequest): void {
+  send({
+    id: request.id,
+    type: "auth_status",
+    text: authStorage.hasAuth("openai-codex") ? "true" : "false",
+  });
 }
 
 async function handleInit(request: SidecarRequest): Promise<void> {
@@ -242,6 +251,10 @@ async function handlePrompt(request: SidecarRequest): Promise<void> {
 async function handleRequest(request: SidecarRequest): Promise<void> {
   if (request.type === "oauth_login") {
     await handleOAuthLogin(request);
+    return;
+  }
+  if (request.type === "auth_status") {
+    handleAuthStatus(request);
     return;
   }
   if (request.type === "init") {

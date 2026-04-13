@@ -12,6 +12,13 @@ struct ConversationSummary: Identifiable, Hashable {
     let updatedAt: Double
 }
 
+struct ProjectSummary: Identifiable, Hashable {
+    let id: Int64
+    let path: String
+    let name: String
+    let updatedAt: Double
+}
+
 struct StoredMessage: Identifiable, Hashable {
     let id: Int64
     let role: String
@@ -81,6 +88,32 @@ actor SQLiteStore {
         return rows
     }
 
+    func listProjects() throws -> [ProjectSummary] {
+        let sql = """
+        SELECT id, path, name, updated_at
+        FROM projects
+        ORDER BY updated_at DESC;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw StoreError.prepareFailed(lastError())
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        var rows: [ProjectSummary] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            rows.append(
+                ProjectSummary(
+                    id: sqlite3_column_int64(stmt, 0),
+                    path: String(cString: sqlite3_column_text(stmt, 1)),
+                    name: String(cString: sqlite3_column_text(stmt, 2)),
+                    updatedAt: sqlite3_column_double(stmt, 3)
+                )
+            )
+        }
+        return rows
+    }
+
     func createConversation(projectPath: String, title: String? = nil) throws -> ConversationSummary {
         let projectID = try ensureProject(path: projectPath)
         let generatedTitle: String
@@ -109,6 +142,20 @@ actor SQLiteStore {
         }
 
         guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw StoreError.stepFailed(lastError())
+        }
+
+        let touchProject = "UPDATE projects SET updated_at = ? WHERE id = ?;"
+        var touchStmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, touchProject, -1, &touchStmt, nil) == SQLITE_OK else {
+            throw StoreError.prepareFailed(lastError())
+        }
+        defer { sqlite3_finalize(touchStmt) }
+        guard sqlite3_bind_double(touchStmt, 1, now) == SQLITE_OK,
+              sqlite3_bind_int64(touchStmt, 2, projectID) == SQLITE_OK else {
+            throw StoreError.bindFailed(lastError())
+        }
+        guard sqlite3_step(touchStmt) == SQLITE_DONE else {
             throw StoreError.stepFailed(lastError())
         }
 
@@ -184,6 +231,75 @@ actor SQLiteStore {
             throw StoreError.bindFailed(lastError())
         }
         guard sqlite3_step(touchStmt) == SQLITE_DONE else {
+            throw StoreError.stepFailed(lastError())
+        }
+
+        let touchProject = """
+        UPDATE projects
+        SET updated_at = ?
+        WHERE id = (SELECT project_id FROM conversations WHERE id = ?);
+        """
+        var projectStmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, touchProject, -1, &projectStmt, nil) == SQLITE_OK else {
+            throw StoreError.prepareFailed(lastError())
+        }
+        defer { sqlite3_finalize(projectStmt) }
+        guard sqlite3_bind_double(projectStmt, 1, now) == SQLITE_OK,
+              sqlite3_bind_int64(projectStmt, 2, conversationID) == SQLITE_OK else {
+            throw StoreError.bindFailed(lastError())
+        }
+        guard sqlite3_step(projectStmt) == SQLITE_DONE else {
+            throw StoreError.stepFailed(lastError())
+        }
+    }
+
+    func maybeSetConversationTitleFromFirstUserMessage(conversationID: Int64, text: String) throws {
+        let countSQL = "SELECT COUNT(*) FROM messages WHERE conversation_id = ?;"
+        var countStmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, countSQL, -1, &countStmt, nil) == SQLITE_OK else {
+            throw StoreError.prepareFailed(lastError())
+        }
+        defer { sqlite3_finalize(countStmt) }
+        guard sqlite3_bind_int64(countStmt, 1, conversationID) == SQLITE_OK else {
+            throw StoreError.bindFailed(lastError())
+        }
+        guard sqlite3_step(countStmt) == SQLITE_ROW else {
+            throw StoreError.stepFailed(lastError())
+        }
+        let messageCount = sqlite3_column_int64(countStmt, 0)
+        guard messageCount == 0 else { return }
+
+        let title = conversationTitle(from: text)
+        guard !title.isEmpty else { return }
+
+        let now = Date().timeIntervalSince1970
+        let updateSQL = "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?;"
+        var updateStmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, updateSQL, -1, &updateStmt, nil) == SQLITE_OK else {
+            throw StoreError.prepareFailed(lastError())
+        }
+        defer { sqlite3_finalize(updateStmt) }
+        guard sqlite3_bind_text(updateStmt, 1, title, -1, SQLITE_TRANSIENT) == SQLITE_OK,
+              sqlite3_bind_double(updateStmt, 2, now) == SQLITE_OK,
+              sqlite3_bind_int64(updateStmt, 3, conversationID) == SQLITE_OK else {
+            throw StoreError.bindFailed(lastError())
+        }
+        guard sqlite3_step(updateStmt) == SQLITE_DONE else {
+            throw StoreError.stepFailed(lastError())
+        }
+    }
+
+    func deleteConversation(id: Int64) throws {
+        let sql = "DELETE FROM conversations WHERE id = ?;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw StoreError.prepareFailed(lastError())
+        }
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_bind_int64(stmt, 1, id) == SQLITE_OK else {
+            throw StoreError.bindFailed(lastError())
+        }
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw StoreError.stepFailed(lastError())
         }
     }
@@ -313,5 +429,21 @@ actor SQLiteStore {
             return String(cString: sqlite3_errmsg(db))
         }
         return "Unknown SQLite error"
+    }
+
+    private func conversationTitle(from text: String) -> String {
+        let oneLine = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .split(separator: "\n")
+            .first?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !oneLine.isEmpty else { return "" }
+
+        let maxLength = 44
+        if oneLine.count > maxLength {
+            let cutoff = oneLine.index(oneLine.startIndex, offsetBy: maxLength)
+            return String(oneLine[..<cutoff]).trimmingCharacters(in: .whitespacesAndNewlines) + "..."
+        }
+        return oneLine
     }
 }
