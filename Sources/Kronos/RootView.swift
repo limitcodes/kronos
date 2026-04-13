@@ -4,11 +4,12 @@ import AppKit
 private struct ChatMessage: Identifiable, Hashable {
     let id = UUID()
     let role: Role
-    let text: String
+    var text: String
 
     enum Role {
         case user
         case assistant
+        case tool
     }
 }
 
@@ -22,6 +23,8 @@ private final class AppViewModel: ObservableObject {
 
     @Published var phase: Phase = .openAIAuth
     @Published var selectedProjectURL: URL?
+    @Published var conversations: [ConversationSummary] = []
+    @Published var selectedConversationID: Int64?
     @Published var messages: [ChatMessage] = []
     @Published var draft = ""
     @Published var statusText = "OpenAI provider only."
@@ -29,14 +32,31 @@ private final class AppViewModel: ObservableObject {
     @Published var isBusy = false
 
     private let sidecar = SidecarClient()
+    private var storeTask: Task<Void, Never>?
+    private var store: SQLiteStore?
     private var isSessionInitialized = false
+
+    init() {
+        storeTask = Task {
+            do {
+                self.store = try await SQLiteStore()
+            } catch {
+                self.errorText = error.localizedDescription
+            }
+        }
+    }
 
     func loginWithOpenAI() {
         isBusy = true
         errorText = nil
+        statusText = "Opening browser for OpenAI login..."
         Task {
             do {
-                try await sidecar.loginWithOpenAI()
+                try await sidecar.loginWithOpenAI { progress in
+                    Task { @MainActor in
+                        self.statusText = progress
+                    }
+                }
                 statusText = "OpenAI OAuth login complete."
                 phase = .projectSelection
             } catch {
@@ -59,23 +79,98 @@ private final class AppViewModel: ObservableObject {
         phase = .workspace
         statusText = "Project selected: \(url.lastPathComponent)"
         errorText = nil
-        Task { await ensureSession() }
+
+        Task {
+            await ensureSession()
+            await loadConversations()
+        }
+    }
+
+    func createNewConversation() {
+        guard let projectPath = selectedProjectURL?.path else { return }
+        Task {
+            do {
+                guard let store else { return }
+                let convo = try await store.createConversation(projectPath: projectPath)
+                conversations.insert(convo, at: 0)
+                selectedConversationID = convo.id
+                messages = []
+            } catch {
+                errorText = error.localizedDescription
+            }
+        }
+    }
+
+    func selectConversation(_ id: Int64?) {
+        guard let id else { return }
+        Task {
+            do {
+                guard let store else { return }
+                let rows = try await store.listMessages(conversationID: id)
+                messages = rows.map { row in
+                    let role: ChatMessage.Role
+                    switch row.role {
+                    case "user": role = .user
+                    case "assistant": role = .assistant
+                    default: role = .tool
+                    }
+                    return ChatMessage(role: role, text: row.text)
+                }
+            } catch {
+                errorText = error.localizedDescription
+            }
+        }
     }
 
     func sendPrompt() {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+        guard let conversationID = selectedConversationID else {
+            errorText = "Create or select a chat first."
+            return
+        }
 
         draft = ""
         messages.append(ChatMessage(role: .user, text: text))
+        let assistantIndex = messages.count
+        messages.append(ChatMessage(role: .assistant, text: ""))
         isBusy = true
         errorText = nil
 
         Task {
-            await ensureSession()
             do {
-                let response = try await sidecar.prompt(text)
-                messages.append(ChatMessage(role: .assistant, text: response))
+                if let store {
+                    try await store.appendMessage(conversationID: conversationID, role: "user", text: text)
+                }
+
+                let response = try await sidecar.prompt(
+                    text,
+                    onDelta: { delta in
+                        Task { @MainActor in
+                            guard self.messages.indices.contains(assistantIndex) else { return }
+                            self.messages[assistantIndex].text += delta
+                        }
+                    },
+                    onToolEvent: { event in
+                        Task { @MainActor in
+                            switch event {
+                            case .start(let msg), .update(let msg), .end(let msg):
+                                self.messages.append(ChatMessage(role: .tool, text: msg))
+                            }
+                        }
+                    }
+                )
+
+                if messages.indices.contains(assistantIndex),
+                   messages[assistantIndex].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    messages[assistantIndex].text = response
+                }
+
+                if let store {
+                    let assistantText = messages.indices.contains(assistantIndex) ? messages[assistantIndex].text : response
+                    try await store.appendMessage(conversationID: conversationID, role: "assistant", text: assistantText)
+                }
+                await loadConversations()
             } catch {
                 errorText = error.localizedDescription
             }
@@ -89,15 +184,33 @@ private final class AppViewModel: ObservableObject {
 
         isBusy = true
         do {
-            let model = try await sidecar.initialize(
-                projectPath: projectURL.path
-            )
+            let model = try await sidecar.initialize(projectPath: projectURL.path)
             statusText = "OpenAI connected. Model: \(model)"
             isSessionInitialized = true
         } catch {
             errorText = "Failed to initialize agent: \(error.localizedDescription)"
         }
         isBusy = false
+    }
+
+    private func loadConversations() async {
+        guard let projectPath = selectedProjectURL?.path else { return }
+        do {
+            guard let store else { return }
+            var rows = try await store.listConversations(projectPath: projectPath)
+            if rows.isEmpty {
+                let first = try await store.createConversation(projectPath: projectPath)
+                rows = [first]
+            }
+            conversations = rows
+
+            if selectedConversationID == nil || !rows.contains(where: { $0.id == selectedConversationID }) {
+                selectedConversationID = rows.first?.id
+            }
+            selectConversation(selectedConversationID)
+        } catch {
+            errorText = error.localizedDescription
+        }
     }
 }
 
@@ -191,13 +304,24 @@ private struct WorkspaceView: View {
 
     var body: some View {
         NavigationSplitView {
-            List {
-                if let projectURL = model.selectedProjectURL {
-                    Label(projectURL.lastPathComponent, systemImage: "folder")
+            VStack(spacing: 10) {
+                Button("New Chat", action: model.createNewConversation)
+                    .buttonStyle(.borderedProminent)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                List(selection: $model.selectedConversationID) {
+                    ForEach(model.conversations) { convo in
+                        Text(convo.title)
+                            .tag(Optional(convo.id))
+                    }
                 }
+                .listStyle(.sidebar)
             }
-            .navigationTitle("Projects")
-            .listStyle(.sidebar)
+            .padding(10)
+            .navigationTitle("Chats")
+            .onChange(of: model.selectedConversationID) { _, value in
+                model.selectConversation(value)
+            }
         } detail: {
             ScrollViewReader { proxy in
                 ScrollView {
@@ -260,22 +384,44 @@ private struct MessageBubble: View {
 
     var body: some View {
         HStack {
-            if message.role == .assistant {
+            switch message.role {
+            case .assistant:
                 bubble
                 Spacer(minLength: 80)
-            } else {
+            case .user:
                 Spacer(minLength: 80)
                 bubble
+            case .tool:
+                bubble
+                Spacer(minLength: 80)
             }
         }
     }
 
     private var bubble: some View {
-        Text(message.text)
-            .textSelection(.enabled)
+        MarkdownTextView(text: message.text)
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
             .modifier(MessageBubbleBackground(role: message.role))
+    }
+}
+
+private struct MarkdownTextView: View {
+    let text: String
+
+    var body: some View {
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+        let options = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace
+        )
+
+        if let markdown = try? AttributedString(markdown: normalized, options: options) {
+            Text(markdown)
+                .textSelection(.enabled)
+        } else {
+            Text(normalized)
+                .textSelection(.enabled)
+        }
     }
 }
 
@@ -284,13 +430,22 @@ private struct MessageBubbleBackground: ViewModifier {
 
     @ViewBuilder
     func body(content: Content) -> some View {
-        if role == .user {
+        switch role {
+        case .user:
             content.background {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .fill(.regularMaterial)
             }
-        } else {
+        case .assistant:
             content
+        case .tool:
+            content
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .background {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(.thinMaterial)
+                }
         }
     }
 }

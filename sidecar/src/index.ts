@@ -18,7 +18,16 @@ type SidecarRequest = {
 
 type SidecarResponse = {
   id?: string;
-  type: "oauth_ok" | "init_ok" | "prompt_result" | "error";
+  type:
+    | "oauth_progress"
+    | "oauth_ok"
+    | "init_ok"
+    | "prompt_delta"
+    | "tool_start"
+    | "tool_update"
+    | "tool_end"
+    | "prompt_result"
+    | "error";
   stage?: "opening_browser" | "logging_in";
   model?: string;
   text?: string;
@@ -30,7 +39,7 @@ const modelRegistry = ModelRegistry.create(authStorage);
 let session:
   | Awaited<ReturnType<typeof createAgentSession>>["session"]
   | undefined;
-let activePrompt = false;
+let activePrompt: { requestId: string } | null = null;
 let assistantText = "";
 let unsubscribe: (() => void) | undefined;
 
@@ -56,13 +65,21 @@ async function handleOAuthLogin(request: SidecarRequest): Promise<void> {
   try {
     await authStorage.login("openai-codex", {
       onAuth(info) {
-        send({ id: request.id, type: "oauth_ok", stage: "opening_browser" });
+        send({
+          type: "oauth_progress",
+          stage: "opening_browser",
+          text: info.instructions ?? "Opening browser for OpenAI login...",
+        });
         const opener = process.platform === "darwin" ? "open" : "xdg-open";
         spawn(opener, [info.url], { stdio: "ignore", detached: true }).unref();
       },
       onProgress(message) {
         if (message) {
-          send({ id: request.id, type: "oauth_ok", stage: "logging_in" });
+          send({
+            type: "oauth_progress",
+            stage: "logging_in",
+            text: message,
+          });
         }
       },
       async onPrompt() {
@@ -117,7 +134,49 @@ async function handleInit(request: SidecarRequest): Promise<void> {
         event.type === "message_update" &&
         event.assistantMessageEvent?.type === "text_delta"
       ) {
-        assistantText += event.assistantMessageEvent.delta ?? "";
+        const delta = event.assistantMessageEvent.delta ?? "";
+        assistantText += delta;
+        send({
+          id: activePrompt.requestId,
+          type: "prompt_delta",
+          text: delta,
+        });
+      }
+
+      if (activePrompt && event.type === "tool_execution_start") {
+        send({
+          id: activePrompt.requestId,
+          type: "tool_start",
+          text: event.toolName
+            ? `Running tool: ${event.toolName}`
+            : "Running tool...",
+        });
+        return;
+      }
+
+      if (activePrompt && event.type === "tool_execution_update") {
+        const update =
+          (typeof event.output === "string" && event.output) ||
+          (typeof event.delta === "string" && event.delta) ||
+          (typeof event.chunk === "string" && event.chunk) ||
+          (typeof event.data === "string" && event.data) ||
+          "";
+        if (update) {
+          send({
+            id: activePrompt.requestId,
+            type: "tool_update",
+            text: update,
+          });
+        }
+        return;
+      }
+
+      if (activePrompt && event.type === "tool_execution_end") {
+        send({
+          id: activePrompt.requestId,
+          type: "tool_end",
+          text: event.isError ? "Tool finished with error." : "Tool finished.",
+        });
       }
     });
     send({
@@ -160,7 +219,7 @@ async function handlePrompt(request: SidecarRequest): Promise<void> {
     return;
   }
 
-  activePrompt = true;
+  activePrompt = { requestId: request.id };
   assistantText = "";
   try {
     await session.prompt(request.text);
@@ -176,7 +235,7 @@ async function handlePrompt(request: SidecarRequest): Promise<void> {
       error: error instanceof Error ? error.message : String(error),
     });
   } finally {
-    activePrompt = false;
+    activePrompt = null;
   }
 }
 

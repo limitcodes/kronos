@@ -1,6 +1,12 @@
 import Foundation
 
 actor SidecarClient {
+    enum ToolEvent {
+        case start(String)
+        case update(String)
+        case end(String)
+    }
+
     private enum SidecarError: LocalizedError {
         case sidecarNotFound
         case processUnavailable
@@ -43,14 +49,19 @@ actor SidecarClient {
     private var stderrPipe: Pipe?
     private var pending: [String: CheckedContinuation<SidecarResponse, Error>] = [:]
     private var readBuffer = Data()
+    private var oauthProgressHandler: (@Sendable (String) -> Void)?
+    private var promptDeltaHandlers: [String: (@Sendable (String) -> Void)] = [:]
+    private var toolEventHandlers: [String: (@Sendable (ToolEvent) -> Void)] = [:]
 
-    func loginWithOpenAI() async throws {
+    func loginWithOpenAI(onProgress: @escaping @Sendable (String) -> Void) async throws {
         try startProcessIfNeeded()
+        oauthProgressHandler = onProgress
         let response = try await sendRequest(
             type: "oauth_login",
             projectPath: nil,
             text: nil
         )
+        oauthProgressHandler = nil
         if response.type == "error" {
             throw SidecarError.requestFailed(response.error ?? "OAuth login failed.")
         }
@@ -69,11 +80,17 @@ actor SidecarClient {
         return response.model ?? "openai/unknown"
     }
 
-    func prompt(_ text: String) async throws -> String {
+    func prompt(
+        _ text: String,
+        onDelta: @escaping @Sendable (String) -> Void,
+        onToolEvent: @escaping @Sendable (ToolEvent) -> Void
+    ) async throws -> String {
         let response = try await sendRequest(
             type: "prompt",
             projectPath: nil,
-            text: text
+            text: text,
+            onDelta: onDelta,
+            onToolEvent: onToolEvent
         )
         guard response.type == "prompt_result" else {
             throw SidecarError.requestFailed(response.error ?? "Prompt failed.")
@@ -140,7 +157,9 @@ actor SidecarClient {
     private func sendRequest(
         type: String,
         projectPath: String?,
-        text: String?
+        text: String?,
+        onDelta: (@Sendable (String) -> Void)? = nil,
+        onToolEvent: (@Sendable (ToolEvent) -> Void)? = nil
     ) async throws -> SidecarResponse {
         guard let stdin = stdinPipe?.fileHandleForWriting else {
             throw SidecarError.processUnavailable
@@ -157,6 +176,12 @@ actor SidecarClient {
 
         return try await withCheckedThrowingContinuation { continuation in
             pending[id] = continuation
+            if let onDelta {
+                promptDeltaHandlers[id] = onDelta
+            }
+            if let onToolEvent {
+                toolEventHandlers[id] = onToolEvent
+            }
             stdin.write(payload)
             stdin.write(Data([0x0A]))
         }
@@ -173,10 +198,43 @@ actor SidecarClient {
             guard let response = try? JSONDecoder().decode(SidecarResponse.self, from: lineData) else {
                 continue
             }
+            if response.type == "oauth_progress" {
+                let progressText = response.text ?? response.stage ?? "Completing login..."
+                if let handler = oauthProgressHandler {
+                    handler(progressText)
+                }
+                continue
+            }
+            if response.type == "prompt_delta", let responseID = response.id {
+                if let delta = response.text, let handler = promptDeltaHandlers[responseID] {
+                    handler(delta)
+                }
+                continue
+            }
+            if response.type == "tool_start", let responseID = response.id {
+                if let text = response.text, let handler = toolEventHandlers[responseID] {
+                    handler(.start(text))
+                }
+                continue
+            }
+            if response.type == "tool_update", let responseID = response.id {
+                if let text = response.text, let handler = toolEventHandlers[responseID] {
+                    handler(.update(text))
+                }
+                continue
+            }
+            if response.type == "tool_end", let responseID = response.id {
+                if let text = response.text, let handler = toolEventHandlers[responseID] {
+                    handler(.end(text))
+                }
+                continue
+            }
             guard let responseID = response.id else { continue }
             guard let continuation = pending.removeValue(forKey: responseID) else {
                 continue
             }
+            promptDeltaHandlers.removeValue(forKey: responseID)
+            toolEventHandlers.removeValue(forKey: responseID)
             continuation.resume(returning: response)
         }
     }
