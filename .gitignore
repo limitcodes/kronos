@@ -1,0 +1,15 @@
+# SwiftPM build artifacts
+.build/
+
+# App bundle output from local run script
+dist/
+
+# SwiftPM and Xcode user/workspace data
+.swiftpm/
+DerivedData/
+*.xcuserstate
+xcuserdata/
+
+# macOS
+.DS_Store
+
