@@ -2,8 +2,8 @@
 set -euo pipefail
 
 MODE="${1:-run}"
-APP_NAME="CounterGlassApp"
-BUNDLE_ID="com.haripritam.counterglassapp"
+APP_NAME="Kronos"
+BUNDLE_ID="com.haripritam.kronos"
 MIN_SYSTEM_VERSION="14.0"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -15,6 +15,15 @@ APP_BINARY="$APP_MACOS/$APP_NAME"
 INFO_PLIST="$APP_CONTENTS/Info.plist"
 
 pkill -x "$APP_NAME" >/dev/null 2>&1 || true
+
+if [[ -f "$ROOT_DIR/sidecar/package.json" ]]; then
+  pushd "$ROOT_DIR/sidecar" >/dev/null
+  if [[ ! -d node_modules ]]; then
+    npm install
+  fi
+  npm run build
+  popd >/dev/null
+fi
 
 swift build
 BUILD_BINARY="$(swift build --show-bin-path)/$APP_NAME"

@@ -13,3 +13,6 @@ xcuserdata/
 # macOS
 .DS_Store
 
+# TypeScript sidecar artifacts
+sidecar/node_modules/
+sidecar/dist/

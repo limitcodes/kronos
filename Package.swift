@@ -2,17 +2,17 @@
 import PackageDescription
 
 let package = Package(
-    name: "CounterGlassApp",
+    name: "Kronos",
     platforms: [
         .macOS(.v14)
     ],
     products: [
-        .executable(name: "CounterGlassApp", targets: ["CounterGlassApp"])
+        .executable(name: "Kronos", targets: ["Kronos"])
     ],
     targets: [
         .executableTarget(
-            name: "CounterGlassApp",
-            path: "Sources/CounterGlassApp"
+            name: "Kronos",
+            path: "Sources/Kronos"
         )
     ]
 )
