@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import MarkdownUI
 
 struct NewChatActionKey: FocusedValueKey {
     typealias Value = () -> Void
@@ -517,9 +518,6 @@ private struct WorkspaceView: View {
                 }
                 .overlay(alignment: .top) {
                     VStack(spacing: 6) {
-                        Text(model.statusText)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
                         if let errorText = model.errorText {
                             Text(errorText)
                                 .font(.caption)
@@ -664,19 +662,65 @@ private struct MessageBubble: View {
 private struct MarkdownTextView: View {
     let text: String
 
+    private static let chatTheme = Theme.gitHub
+        .text {
+            ForegroundColor(.primary)
+            BackgroundColor(nil)
+            FontSize(14)
+        }
+        .code {
+            FontFamilyVariant(.monospaced)
+            FontSize(.em(0.85))
+            ForegroundColor(.primary)
+            BackgroundColor(nil)
+        }
+        .codeBlock { configuration in
+            ScrollView(.horizontal, showsIndicators: false) {
+                configuration.label
+                    .padding(.vertical, 2)
+                    .markdownTextStyle {
+                        FontFamilyVariant(.monospaced)
+                        FontSize(.em(0.9))
+                        ForegroundColor(.primary)
+                        BackgroundColor(nil)
+                    }
+            }
+            .markdownMargin(top: 0, bottom: 16)
+        }
+
     var body: some View {
         let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
-        let options = AttributedString.MarkdownParsingOptions(
-            interpretedSyntax: .inlineOnlyPreservingWhitespace
-        )
+        let renderedMarkdown = preserveSingleLineBreaks(in: normalized)
+        Markdown(renderedMarkdown)
+            .markdownTheme(Self.chatTheme)
+            .textSelection(.enabled)
+    }
 
-        if let markdown = try? AttributedString(markdown: normalized, options: options) {
-            Text(markdown)
-                .textSelection(.enabled)
-        } else {
-            Text(normalized)
-                .textSelection(.enabled)
+    private func preserveSingleLineBreaks(in markdown: String) -> String {
+        let lines = markdown.components(separatedBy: "\n")
+        guard lines.count > 1 else { return markdown }
+
+        var output: [String] = []
+        output.reserveCapacity(lines.count)
+        var insideFence = false
+
+        for index in lines.indices {
+            var line = lines[index]
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+                insideFence.toggle()
+            }
+
+            if !insideFence && index < lines.count - 1 {
+                let next = lines[index + 1]
+                if !line.isEmpty && !next.isEmpty && !line.hasSuffix("  ") {
+                    line += "  "
+                }
+            }
+            output.append(line)
         }
+
+        return output.joined(separator: "\n")
     }
 }
 
@@ -700,7 +744,7 @@ private struct MessageBubbleBackground: ViewModifier {
                 .background {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(.thinMaterial)
-                }
+            }
         }
     }
 }
